@@ -9,7 +9,7 @@ export async function GET(req: NextRequest) {
     if (!visitorId) {
       return NextResponse.json({ favorites: [] });
     }
-    return NextResponse.json({ favorites: getFavorites(visitorId) });
+    return NextResponse.json({ favorites: await getFavorites(visitorId) });
   } catch (err) {
     console.error('GET /api/favorites failed:', err);
     return NextResponse.json({ error: 'Failed to load favorites' }, { status: 500 });
@@ -26,7 +26,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'visitorId and placeId are required' }, { status: 400 });
     }
 
-    const result = toggleFavorite(visitorId, placeId);
+    const result = await toggleFavorite(visitorId, placeId);
     return NextResponse.json(result);
   } catch (err) {
     console.error('POST /api/favorites failed:', err);

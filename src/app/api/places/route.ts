@@ -26,7 +26,7 @@ export async function GET(req: NextRequest) {
     const userLat = latRaw ? Number(latRaw) : undefined;
     const userLng = lngRaw ? Number(lngRaw) : undefined;
 
-    const data = listPlaces({
+    const data = await listPlaces({
       category,
       city,
       district,
@@ -70,7 +70,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Valid map coordinates are required' }, { status: 400 });
     }
 
-    const created = createPlace({
+    const created = await createPlace({
       category,
       city: (body.city || 'baghdad') as CitySlug,
       districtAr: String(body.districtAr),

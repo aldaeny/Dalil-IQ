@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { createClient } from '@libsql/client';
 import { SEED_FUEL_REPORTS, SEED_PLACES, SEED_REVIEWS } from './seed-data';
 import type {
   CategorySlug,
@@ -19,29 +19,29 @@ const DATA_DIR = path.join(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'dalil.db');
 
 declare global {
-  var __dalilDb: DatabaseSync | undefined;
+  var __dalilDb: ReturnType<typeof createClient> | undefined;
   var __dalilDbInitialized: boolean | undefined;
 }
 
-function getDb(): DatabaseSync {
+function getDb() {
   if (!globalThis.__dalilDb) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    const db = new DatabaseSync(DB_PATH);
-    db.exec('PRAGMA journal_mode = WAL;');
-    db.exec('PRAGMA foreign_keys = ON;');
-    globalThis.__dalilDb = db;
+    const client = createClient({
+      url: `file:${DB_PATH}`,
+    });
+    globalThis.__dalilDb = client;
   }
 
   if (!globalThis.__dalilDbInitialized) {
-    initializeAndSeed(globalThis.__dalilDb);
+    initializeAndSeed(globalThis.__dalilDb!);
     globalThis.__dalilDbInitialized = true;
   }
 
-  return globalThis.__dalilDb;
+  return globalThis.__dalilDb!;
 }
 
-function initializeAndSeed(db: DatabaseSync): void {
-  db.exec(`
+async function initializeAndSeed(db: ReturnType<typeof createClient>): Promise<void> {
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS places (
       id TEXT PRIMARY KEY,
       slug TEXT NOT NULL UNIQUE,
@@ -111,32 +111,12 @@ function initializeAndSeed(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_fuel_reports_place_id ON fuel_reports(place_id);
   `);
 
-  const countRow = db.prepare('SELECT COUNT(*) as cnt FROM places').get() as { cnt: number };
-  if (countRow.cnt === 0) {
+  const countResult = await db.execute('SELECT COUNT(*) as cnt FROM places');
+  const countRow = countResult.rows[0] as { cnt: number } | undefined;
+  if (!countRow || countRow.cnt === 0) {
     const nowIso = new Date().toISOString();
 
-    const insertPlace = db.prepare(`
-      INSERT INTO places (
-        id, slug, category, city, district_ar, district_en,
-        name_ar, name_en, description_ar, description_en,
-        address_ar, address_en, lat, lng, phone, price_level,
-        is_24_hours, open_time, close_time, image_url,
-        amenities_json, metadata_json, verified, featured,
-        rating_avg, review_count, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const insertReview = db.prepare(`
-      INSERT INTO reviews (id, place_id, author_name, rating, comment, visit_type, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const insertFuelReport = db.prepare(`
-      INSERT INTO fuel_reports (id, place_id, queue_status, fuel_available_json, note, reporter_name, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    db.exec('BEGIN;');
+    await db.execute('BEGIN TRANSACTION');
     try {
       for (let i = 0; i < SEED_PLACES.length; i++) {
         const p = SEED_PLACES[i];
@@ -147,66 +127,84 @@ function initializeAndSeed(db: DatabaseSync): void {
             ? Math.round((reviewsForPlace.reduce((s, r) => s + r.rating, 0) / reviewCount) * 10) / 10
             : 0;
 
-        insertPlace.run(
-          p.id,
-          p.slug,
-          p.category,
-          p.city,
-          p.districtAr,
-          p.districtEn,
-          p.nameAr,
-          p.nameEn,
-          p.descriptionAr,
-          p.descriptionEn,
-          p.addressAr,
-          p.addressEn,
-          p.lat,
-          p.lng,
-          p.phone,
-          p.priceLevel,
-          p.is24Hours ? 1 : 0,
-          p.openTime,
-          p.closeTime,
-          p.imageUrl,
-          JSON.stringify(p.amenities),
-          JSON.stringify(p.metadata),
-          p.verified ? 1 : 0,
-          p.featured ? 1 : 0,
-          ratingAvg,
-          reviewCount,
-          new Date(Date.now() - i * 3600_000).toISOString()
-        );
+        await db.execute({
+          sql: `
+            INSERT INTO places (
+              id, slug, category, city, district_ar, district_en,
+              name_ar, name_en, description_ar, description_en,
+              address_ar, address_en, lat, lng, phone, price_level,
+              is_24_hours, open_time, close_time, image_url,
+              amenities_json, metadata_json, verified, featured,
+              rating_avg, review_count, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+          args: [
+            p.id,
+            p.slug,
+            p.category,
+            p.city,
+            p.districtAr,
+            p.districtEn,
+            p.nameAr,
+            p.nameEn,
+            p.descriptionAr,
+            p.descriptionEn,
+            p.addressAr,
+            p.addressEn,
+            p.lat,
+            p.lng,
+            p.phone,
+            p.priceLevel,
+            p.is24Hours ? 1 : 0,
+            p.openTime,
+            p.closeTime,
+            p.imageUrl,
+            JSON.stringify(p.amenities),
+            JSON.stringify(p.metadata),
+            p.verified ? 1 : 0,
+            p.featured ? 1 : 0,
+            ratingAvg,
+            reviewCount,
+            new Date(Date.now() - i * 3600_000).toISOString(),
+          ],
+        });
       }
 
       for (let i = 0; i < SEED_REVIEWS.length; i++) {
         const r = SEED_REVIEWS[i];
-        insertReview.run(
-          r.id,
-          r.placeId,
-          r.authorName,
-          r.rating,
-          r.comment,
-          r.visitType,
-          new Date(Date.now() - (i + 1) * 7200_000).toISOString()
-        );
+        await db.execute({
+          sql: `INSERT INTO reviews (id, place_id, author_name, rating, comment, visit_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            r.id,
+            r.placeId,
+            r.authorName,
+            r.rating,
+            r.comment,
+            r.visitType,
+            new Date(Date.now() - (i + 1) * 7200_000).toISOString(),
+          ],
+        });
       }
 
       for (let i = 0; i < SEED_FUEL_REPORTS.length; i++) {
         const f = SEED_FUEL_REPORTS[i];
-        insertFuelReport.run(
-          f.id,
-          f.placeId,
-          f.queueStatus,
-          JSON.stringify(f.fuelAvailable),
-          f.note,
-          f.reporterName,
-          new Date(Date.now() - (i + 1) * 900_000).toISOString()
-        );
+        await db.execute({
+          sql: `INSERT INTO fuel_reports (id, place_id, queue_status, fuel_available_json, note, reporter_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            f.id,
+            f.placeId,
+            f.queueStatus,
+            JSON.stringify(f.fuelAvailable),
+            f.note,
+            f.reporterName,
+            new Date(Date.now() - (i + 1) * 900_000).toISOString(),
+          ],
+        });
       }
 
-      db.exec('COMMIT;');
+      await db.execute('COMMIT');
     } catch (err) {
-      db.exec('ROLLBACK;');
+      await db.execute('ROLLBACK');
       throw err;
     }
     void nowIso;
@@ -243,48 +241,48 @@ interface PlaceRow {
   created_at: string;
 }
 
-function mapPlaceRow(row: PlaceRow): Place {
+function mapPlaceRow(row: Record<string, unknown>): Place {
   let amenities: string[] = [];
   let metadata: PlaceMetadata = {};
   try {
-    amenities = JSON.parse(row.amenities_json || '[]');
+    amenities = JSON.parse((row.amenities_json as string) || '[]');
   } catch {
     amenities = [];
   }
   try {
-    metadata = JSON.parse(row.metadata_json || '{}');
+    metadata = JSON.parse((row.metadata_json as string) || '{}');
   } catch {
     metadata = {};
   }
 
   const place: Place = {
-    id: row.id,
-    slug: row.slug,
+    id: row.id as string,
+    slug: row.slug as string,
     category: row.category as CategorySlug,
     city: row.city as CitySlug,
-    districtAr: row.district_ar,
-    districtEn: row.district_en,
-    nameAr: row.name_ar,
-    nameEn: row.name_en,
-    descriptionAr: row.description_ar,
-    descriptionEn: row.description_en,
-    addressAr: row.address_ar,
-    addressEn: row.address_en,
-    lat: row.lat,
-    lng: row.lng,
-    phone: row.phone,
+    districtAr: row.district_ar as string,
+    districtEn: row.district_en as string,
+    nameAr: row.name_ar as string,
+    nameEn: row.name_en as string,
+    descriptionAr: row.description_ar as string,
+    descriptionEn: row.description_en as string,
+    addressAr: row.address_ar as string,
+    addressEn: row.address_en as string,
+    lat: row.lat as number,
+    lng: row.lng as number,
+    phone: row.phone as string,
     priceLevel: (row.price_level as 1 | 2 | 3) || 2,
     is24Hours: Boolean(row.is_24_hours),
-    openTime: row.open_time,
-    closeTime: row.close_time,
-    imageUrl: row.image_url,
+    openTime: row.open_time as string,
+    closeTime: row.close_time as string,
+    imageUrl: row.image_url as string,
     amenities,
     metadata,
     verified: Boolean(row.verified),
     featured: Boolean(row.featured),
     ratingAvg: Number(row.rating_avg || 0),
     reviewCount: Number(row.review_count || 0),
-    createdAt: row.created_at,
+    createdAt: row.created_at as string,
   };
 
   place.isOpenNow = isPlaceOpenNow(place);
@@ -307,16 +305,20 @@ export interface ListPlacesOptions {
   userLng?: number;
 }
 
-export function listPlaces(options: ListPlacesOptions = {}) {
+export async function listPlaces(options: ListPlacesOptions = {}) {
   const db = getDb();
-  const rows = db.prepare('SELECT * FROM places').all() as unknown as PlaceRow[];
+  const result = await db.execute('SELECT * FROM places');
+  const rows = result.rows as unknown as PlaceRow[];
   const favSet = new Set<string>();
 
   if (options.visitorId) {
-    const favRows = db
-      .prepare('SELECT place_id FROM favorites WHERE visitor_id = ?')
-      .all(options.visitorId) as unknown as { place_id: string }[];
-    for (const f of favRows) favSet.add(f.place_id);
+    const favResult = await db.execute({
+      sql: 'SELECT place_id FROM favorites WHERE visitor_id = ?',
+      args: [options.visitorId],
+    });
+    for (const f of favResult.rows) {
+      favSet.add(f.place_id as string);
+    }
   }
 
   const allPlaces = rows.map((row) => {
@@ -328,7 +330,6 @@ export function listPlaces(options: ListPlacesOptions = {}) {
     return place;
   });
 
-  // Base city/search/favorites filtering BEFORE category counts so counts reflect city/search context accurately
   const qNorm = (options.q || '').trim().toLowerCase();
 
   const matchesContext = (p: Place): boolean => {
@@ -412,7 +413,6 @@ export function listPlaces(options: ListPlacesOptions = {}) {
       if (a.priceLevel !== b.priceLevel) return a.priceLevel - b.priceLevel;
       return b.ratingAvg - a.ratingAvg;
     }
-    // featured default: open first -> featured -> higher rating -> reviews
     if (a.featured !== b.featured) return a.featured ? -1 : 1;
     if (Boolean(a.isOpenNow) !== Boolean(b.isOpenNow)) return a.isOpenNow ? -1 : 1;
     if (b.ratingAvg !== a.ratingAvg) return b.ratingAvg - a.ratingAvg;
@@ -426,12 +426,14 @@ export function listPlaces(options: ListPlacesOptions = {}) {
   };
 }
 
-export function getPlaceDetail(idOrSlug: string, visitorId?: string, userLat?: number, userLng?: number) {
+export async function getPlaceDetail(idOrSlug: string, visitorId?: string, userLat?: number, userLng?: number) {
   const db = getDb();
-  const row = db
-    .prepare('SELECT * FROM places WHERE id = ? OR slug = ? LIMIT 1')
-    .get(idOrSlug, idOrSlug) as unknown as PlaceRow | undefined;
+  const result = await db.execute({
+    sql: 'SELECT * FROM places WHERE id = ? OR slug = ? LIMIT 1',
+    args: [idOrSlug, idOrSlug],
+  });
 
+  const row = result.rows[0] as PlaceRow | undefined;
   if (!row) return null;
 
   const place = mapPlaceRow(row);
@@ -440,61 +442,49 @@ export function getPlaceDetail(idOrSlug: string, visitorId?: string, userLat?: n
   }
 
   if (visitorId) {
-    const fav = db
-      .prepare('SELECT 1 FROM favorites WHERE visitor_id = ? AND place_id = ?')
-      .get(visitorId, place.id);
-    place.isFavorite = Boolean(fav);
+    const favResult = await db.execute({
+      sql: 'SELECT 1 FROM favorites WHERE visitor_id = ? AND place_id = ?',
+      args: [visitorId, place.id],
+    });
+    place.isFavorite = favResult.rows.length > 0;
   }
 
-  const reviewRows = db
-    .prepare('SELECT * FROM reviews WHERE place_id = ? ORDER BY created_at DESC')
-    .all(place.id) as unknown as {
-    id: string;
-    place_id: string;
-    author_name: string;
-    rating: number;
-    comment: string;
-    visit_type: string;
-    created_at: string;
-  }[];
+  const reviewResult = await db.execute({
+    sql: 'SELECT * FROM reviews WHERE place_id = ? ORDER BY created_at DESC',
+    args: [place.id],
+  });
 
-  const reviews: Review[] = reviewRows.map((r) => ({
-    id: r.id,
-    placeId: r.place_id,
-    authorName: r.author_name,
-    rating: r.rating,
-    comment: r.comment,
+  const reviews: Review[] = reviewResult.rows.map((r) => ({
+    id: r.id as string,
+    placeId: r.place_id as string,
+    authorName: r.author_name as string,
+    rating: r.rating as number,
+    comment: r.comment as string,
     visitType: r.visit_type as Review['visitType'],
-    createdAt: r.created_at,
+    createdAt: r.created_at as string,
   }));
 
-  const fuelReportRows = db
-    .prepare('SELECT * FROM fuel_reports WHERE place_id = ? ORDER BY created_at DESC LIMIT 8')
-    .all(place.id) as unknown as {
-    id: string;
-    place_id: string;
-    queue_status: string;
-    fuel_available_json: string;
-    note: string;
-    reporter_name: string;
-    created_at: string;
-  }[];
+  const fuelReportResult = await db.execute({
+    sql: 'SELECT * FROM fuel_reports WHERE place_id = ? ORDER BY created_at DESC LIMIT 8',
+    args: [place.id],
+  });
 
-  const fuelReports: FuelReport[] = fuelReportRows.map((f) => ({
-    id: f.id,
-    placeId: f.place_id,
+  const fuelReports: FuelReport[] = fuelReportResult.rows.map((f) => ({
+    id: f.id as string,
+    placeId: f.place_id as string,
     queueStatus: f.queue_status as QueueStatus,
-    fuelAvailable: JSON.parse(f.fuel_available_json || '[]'),
-    note: f.note,
-    reporterName: f.reporter_name,
-    createdAt: f.created_at,
+    fuelAvailable: JSON.parse((f.fuel_available_json as string) || '[]'),
+    note: f.note as string,
+    reporterName: f.reporter_name as string,
+    createdAt: f.created_at as string,
   }));
 
-  const nearbyRows = db
-    .prepare('SELECT * FROM places WHERE city = ? AND id != ? LIMIT 12')
-    .all(place.city, place.id) as unknown as PlaceRow[];
+  const nearbyResult = await db.execute({
+    sql: 'SELECT * FROM places WHERE city = ? AND id != ? LIMIT 12',
+    args: [place.city, place.id],
+  });
 
-  const nearby = nearbyRows
+  const nearby = (nearbyResult.rows as unknown as PlaceRow[])
     .map((nr) => {
       const np = mapPlaceRow(nr);
       np.distanceKm = haversineDistanceKm(place.lat, place.lng, np.lat, np.lng);
@@ -529,12 +519,12 @@ export interface CreatePlaceInput {
   metadata: PlaceMetadata;
 }
 
-export function createPlace(input: CreatePlaceInput): Place {
+export async function createPlace(input: CreatePlaceInput): Promise<Place> {
   const db = getDb();
   const id = `place-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const baseSlug = (input.nameEn || input.nameAr)
     .toLowerCase()
-    .replace(/[^a-z0-9\u0600-\u06ff]+/g, '-')
+    .replace(/[^a-z0-9؀-ۿ]+/g, '-')
     .replace(/^-|-$/g, '')
     .slice(0, 40);
   const slug = `${baseSlug || 'dalil-place'}-${id.slice(-5)}`;
@@ -544,56 +534,66 @@ export function createPlace(input: CreatePlaceInput): Place {
   const descriptionEn = input.descriptionEn?.trim() || input.descriptionAr.trim();
   const addressEn = input.addressEn?.trim() || input.addressAr.trim();
 
-  db.prepare(`
-    INSERT INTO places (
-      id, slug, category, city, district_ar, district_en,
-      name_ar, name_en, description_ar, description_en,
-      address_ar, address_en, lat, lng, phone, price_level,
-      is_24_hours, open_time, close_time, image_url,
-      amenities_json, metadata_json, verified, featured,
-      rating_avg, review_count, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    slug,
-    input.category,
-    input.city,
-    input.districtAr.trim(),
-    input.districtEn.trim(),
-    input.nameAr.trim(),
-    nameEn,
-    input.descriptionAr.trim(),
-    descriptionEn,
-    input.addressAr.trim(),
-    addressEn,
-    input.lat,
-    input.lng,
-    (input.phone || '').trim(),
-    input.priceLevel,
-    input.is24Hours ? 1 : 0,
-    input.is24Hours ? '00:00' : input.openTime,
-    input.is24Hours ? '23:59' : input.closeTime,
-    input.imageUrl,
-    JSON.stringify(input.amenities),
-    JSON.stringify(input.metadata || {}),
-    0, // user-submitted starts unverified badge
-    0,
-    0,
-    0,
-    nowIso
-  );
+  await db.execute({
+    sql: `
+      INSERT INTO places (
+        id, slug, category, city, district_ar, district_en,
+        name_ar, name_en, description_ar, description_en,
+        address_ar, address_en, lat, lng, phone, price_level,
+        is_24_hours, open_time, close_time, image_url,
+        amenities_json, metadata_json, verified, featured,
+        rating_avg, review_count, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `,
+    args: [
+      id,
+      slug,
+      input.category,
+      input.city,
+      input.districtAr.trim(),
+      input.districtEn.trim(),
+      input.nameAr.trim(),
+      nameEn,
+      input.descriptionAr.trim(),
+      descriptionEn,
+      input.addressAr.trim(),
+      addressEn,
+      input.lat,
+      input.lng,
+      (input.phone || '').trim(),
+      input.priceLevel,
+      input.is24Hours ? 1 : 0,
+      input.is24Hours ? '00:00' : input.openTime,
+      input.is24Hours ? '23:59' : input.closeTime,
+      input.imageUrl,
+      JSON.stringify(input.amenities),
+      JSON.stringify(input.metadata || {}),
+      0,
+      0,
+      0,
+      0,
+      nowIso,
+    ],
+  });
 
-  const row = db.prepare('SELECT * FROM places WHERE id = ?').get(id) as unknown as PlaceRow;
+  const rowResult = await db.execute({
+    sql: 'SELECT * FROM places WHERE id = ?',
+    args: [id],
+  });
+  const row = rowResult.rows[0] as unknown as PlaceRow;
   return mapPlaceRow(row);
 }
 
-export function addReview(
+export async function addReview(
   placeId: string,
   input: { authorName: string; rating: number; comment: string; visitType: Review['visitType'] }
-): { review: Review; ratingAvg: number; reviewCount: number } {
+): Promise<{ review: Review; ratingAvg: number; reviewCount: number }> {
   const db = getDb();
-  const existing = db.prepare('SELECT id FROM places WHERE id = ?').get(placeId);
-  if (!existing) {
+  const existing = await db.execute({
+    sql: 'SELECT id FROM places WHERE id = ?',
+    args: [placeId],
+  });
+  if (existing.rows.length === 0) {
     throw new Error('Place not found');
   }
 
@@ -601,23 +601,28 @@ export function addReview(
   const nowIso = new Date().toISOString();
   const rating = Math.min(5, Math.max(1, Math.round(input.rating)));
 
-  db.exec('BEGIN;');
+  await db.execute('BEGIN TRANSACTION');
   try {
-    db.prepare(`
-      INSERT INTO reviews (id, place_id, author_name, rating, comment, visit_type, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, placeId, input.authorName.trim(), rating, input.comment.trim(), input.visitType || 'family', nowIso);
+    await db.execute({
+      sql: `INSERT INTO reviews (id, place_id, author_name, rating, comment, visit_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      args: [id, placeId, input.authorName.trim(), rating, input.comment.trim(), input.visitType || 'family', nowIso],
+    });
 
-    const stats = db
-      .prepare('SELECT AVG(rating) as avg_rating, COUNT(*) as cnt FROM reviews WHERE place_id = ?')
-      .get(placeId) as unknown as { avg_rating: number; cnt: number };
+    const statsResult = await db.execute({
+      sql: 'SELECT AVG(rating) as avg_rating, COUNT(*) as cnt FROM reviews WHERE place_id = ?',
+      args: [placeId],
+    });
+    const stats = statsResult.rows[0] as { avg_rating: number; cnt: number };
 
     const ratingAvg = Math.round((stats.avg_rating || 0) * 10) / 10;
     const reviewCount = stats.cnt || 0;
 
-    db.prepare('UPDATE places SET rating_avg = ?, review_count = ? WHERE id = ?').run(ratingAvg, reviewCount, placeId);
+    await db.execute({
+      sql: 'UPDATE places SET rating_avg = ?, review_count = ? WHERE id = ?',
+      args: [ratingAvg, reviewCount, placeId],
+    });
 
-    db.exec('COMMIT;');
+    await db.execute('COMMIT');
     return {
       review: {
         id,
@@ -632,17 +637,21 @@ export function addReview(
       reviewCount,
     };
   } catch (err) {
-    db.exec('ROLLBACK;');
+    await db.execute('ROLLBACK');
     throw err;
   }
 }
 
-export function addFuelReport(
+export async function addFuelReport(
   placeId: string,
   input: { queueStatus: QueueStatus; fuelAvailable: FuelType[]; note?: string; reporterName?: string }
-): { report: FuelReport; updatedPlace: Place } {
+): Promise<{ report: FuelReport; updatedPlace: Place }> {
   const db = getDb();
-  const row = db.prepare('SELECT * FROM places WHERE id = ?').get(placeId) as unknown as PlaceRow | undefined;
+  const rowResult = await db.execute({
+    sql: 'SELECT * FROM places WHERE id = ?',
+    args: [placeId],
+  });
+  const row = rowResult.rows[0] as PlaceRow | undefined;
   if (!row) throw new Error('Place not found');
 
   const id = `fr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -652,7 +661,7 @@ export function addFuelReport(
 
   let currentMeta: PlaceMetadata = {};
   try {
-    currentMeta = JSON.parse(row.metadata_json || '{}');
+    currentMeta = JSON.parse((row.metadata_json as string) || '{}');
   } catch {
     currentMeta = {};
   }
@@ -664,21 +673,27 @@ export function addFuelReport(
     lastQueueUpdate: 'الآن',
   };
 
-  db.exec('BEGIN;');
+  await db.execute('BEGIN TRANSACTION');
   try {
-    db.prepare(`
-      INSERT INTO fuel_reports (id, place_id, queue_status, fuel_available_json, note, reporter_name, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, placeId, input.queueStatus, JSON.stringify(input.fuelAvailable), note, reporterName, nowIso);
+    await db.execute({
+      sql: `INSERT INTO fuel_reports (id, place_id, queue_status, fuel_available_json, note, reporter_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      args: [id, placeId, input.queueStatus, JSON.stringify(input.fuelAvailable), note, reporterName, nowIso],
+    });
 
-    db.prepare('UPDATE places SET metadata_json = ? WHERE id = ?').run(JSON.stringify(nextMeta), placeId);
-    db.exec('COMMIT;');
+    await db.execute({
+      sql: 'UPDATE places SET metadata_json = ? WHERE id = ?',
+      args: [JSON.stringify(nextMeta), placeId],
+    });
+    await db.execute('COMMIT');
   } catch (err) {
-    db.exec('ROLLBACK;');
+    await db.execute('ROLLBACK');
     throw err;
   }
 
-  const updatedRow = db.prepare('SELECT * FROM places WHERE id = ?').get(placeId) as unknown as PlaceRow;
+  const updatedRowResult = await db.execute({
+    sql: 'SELECT * FROM places WHERE id = ?',
+    args: [placeId],
+  });
   return {
     report: {
       id,
@@ -689,47 +704,57 @@ export function addFuelReport(
       reporterName,
       createdAt: nowIso,
     },
-    updatedPlace: mapPlaceRow(updatedRow),
+    updatedPlace: mapPlaceRow(updatedRowResult.rows[0]),
   };
 }
 
-export function toggleFavorite(visitorId: string, placeId: string): { isFavorite: boolean; favorites: string[] } {
+export async function toggleFavorite(visitorId: string, placeId: string): Promise<{ isFavorite: boolean; favorites: string[] }> {
   const db = getDb();
-  const exists = db
-    .prepare('SELECT 1 FROM favorites WHERE visitor_id = ? AND place_id = ?')
-    .get(visitorId, placeId);
+  const existsResult = await db.execute({
+    sql: 'SELECT 1 FROM favorites WHERE visitor_id = ? AND place_id = ?',
+    args: [visitorId, placeId],
+  });
 
-  if (exists) {
-    db.prepare('DELETE FROM favorites WHERE visitor_id = ? AND place_id = ?').run(visitorId, placeId);
+  if (existsResult.rows.length > 0) {
+    await db.execute({
+      sql: 'DELETE FROM favorites WHERE visitor_id = ? AND place_id = ?',
+      args: [visitorId, placeId],
+    });
   } else {
-    db.prepare('INSERT OR IGNORE INTO favorites (visitor_id, place_id, created_at) VALUES (?, ?, ?)').run(
-      visitorId,
-      placeId,
-      new Date().toISOString()
-    );
+    await db.execute({
+      sql: 'INSERT OR IGNORE INTO favorites (visitor_id, place_id, created_at) VALUES (?, ?, ?)',
+      args: [visitorId, placeId, new Date().toISOString()],
+    });
   }
 
-  const favRows = db
-    .prepare('SELECT place_id FROM favorites WHERE visitor_id = ?')
-    .all(visitorId) as unknown as { place_id: string }[];
+  const favResult = await db.execute({
+    sql: 'SELECT place_id FROM favorites WHERE visitor_id = ?',
+    args: [visitorId],
+  });
 
   return {
-    isFavorite: !exists,
-    favorites: favRows.map((r) => r.place_id),
+    isFavorite: existsResult.rows.length === 0,
+    favorites: favResult.rows.map((r) => r.place_id as string),
   };
 }
 
-export function getFavorites(visitorId: string): string[] {
+export async function getFavorites(visitorId: string): Promise<string[]> {
   const db = getDb();
-  const favRows = db
-    .prepare('SELECT place_id FROM favorites WHERE visitor_id = ?')
-    .all(visitorId) as unknown as { place_id: string }[];
-  return favRows.map((r) => r.place_id);
+  const favResult = await db.execute({
+    sql: 'SELECT place_id FROM favorites WHERE visitor_id = ?',
+    args: [visitorId],
+  });
+  return favResult.rows.map((r) => r.place_id as string);
 }
 
-export function getHealthStats() {
+export async function getHealthStats() {
   const db = getDb();
-  const placesCount = (db.prepare('SELECT COUNT(*) as cnt FROM places').get() as { cnt: number }).cnt;
-  const reviewsCount = (db.prepare('SELECT COUNT(*) as cnt FROM reviews').get() as { cnt: number }).cnt;
-  return { status: 'ok', placesCount, reviewsCount, dbPath: DB_PATH };
+  const placesResult = await db.execute('SELECT COUNT(*) as cnt FROM places');
+  const reviewsResult = await db.execute('SELECT COUNT(*) as cnt FROM reviews');
+  return {
+    status: 'ok',
+    placesCount: (placesResult.rows[0] as { cnt: number }).cnt,
+    reviewsCount: (reviewsResult.rows[0] as { cnt: number }).cnt,
+    dbPath: DB_PATH,
+  };
 }

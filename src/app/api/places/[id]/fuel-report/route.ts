@@ -20,7 +20,7 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
         ) as FuelType[])
       : [];
 
-    const result = addFuelReport(id, {
+    const result = await addFuelReport(id, {
       queueStatus,
       fuelAvailable,
       note: body.note ? String(body.note) : '',

@@ -13,7 +13,7 @@ export async function GET(req: NextRequest, context: { params: Promise<{ id: str
     const userLat = latRaw ? Number(latRaw) : undefined;
     const userLng = lngRaw ? Number(lngRaw) : undefined;
 
-    const detail = getPlaceDetail(
+    const detail = await getPlaceDetail(
       id,
       visitorId,
       Number.isFinite(userLat) ? userLat : undefined,

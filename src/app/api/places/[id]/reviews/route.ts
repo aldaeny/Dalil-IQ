@@ -21,7 +21,7 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
       return NextResponse.json({ error: 'Rating must be between 1 and 5' }, { status: 400 });
     }
 
-    const result = addReview(id, { authorName, rating, comment, visitType });
+    const result = await addReview(id, { authorName, rating, comment, visitType });
     return NextResponse.json(result, { status: 201 });
   } catch (err) {
     if (err instanceof Error && err.message === 'Place not found') {
