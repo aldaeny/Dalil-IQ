@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createClient } from '@libsql/client';
+import { createClient, type LibsqlClient } from '@libsql/client';
 import { SEED_FUEL_REPORTS, SEED_PLACES, SEED_REVIEWS } from './seed-data';
 import type {
   CategorySlug,
@@ -15,34 +15,45 @@ import type {
 } from './types';
 import { haversineDistanceKm, isPlaceOpenNow } from './utils';
 
-// Use /tmp for Vercel Serverless (read-only filesystem except /tmp)
-const isVercel = process.env.VERCEL === '1';
-const DATA_DIR = isVercel ? '/tmp/data' : path.join(process.cwd(), 'data');
-const DB_PATH = path.join(DATA_DIR, 'dalil.db');
-
+// Database client singleton
 declare global {
-  var __dalilDb: ReturnType<typeof createClient> | undefined;
+  var __dalilDb: LibsqlClient | undefined;
   var __dalilDbInitialized: boolean | undefined;
 }
 
-function getDb() {
+// Check if we're in production (Vercel) with Turso credentials
+const TURSO_DATABASE_URL = process.env.TURSO_DATABASE_URL;
+const TURSO_AUTH_TOKEN = process.env.TURSO_AUTH_TOKEN;
+const USE_TURSO = !!TURSO_DATABASE_URL && !!TURSO_AUTH_TOKEN;
+
+function getDb(): LibsqlClient {
   if (!globalThis.__dalilDb) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const client = createClient({
-      url: `file:${DB_PATH}`,
-    });
-    globalThis.__dalilDb = client;
+    if (USE_TURSO) {
+      // Production: Use Turso (libSQL HTTP) - works on Vercel Serverless
+      globalThis.__dalilDb = createClient({
+        url: TURSO_DATABASE_URL!,
+        authToken: TURSO_AUTH_TOKEN!,
+      });
+    } else {
+      // Local development: Use file-based SQLite
+      const DATA_DIR = path.join(process.cwd(), 'data');
+      const DB_PATH = path.join(DATA_DIR, 'dalil.db');
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      globalThis.__dalilDb = createClient({
+        url: `file:${DB_PATH}`,
+      });
+    }
   }
 
   if (!globalThis.__dalilDbInitialized) {
-    initializeAndSeed(globalThis.__dalilDb!);
+    initializeAndSeed(globalThis.__dalilDb);
     globalThis.__dalilDbInitialized = true;
   }
 
-  return globalThis.__dalilDb!;
+  return globalThis.__dalilDb;
 }
 
-async function initializeAndSeed(db: ReturnType<typeof createClient>): Promise<void> {
+async function initializeAndSeed(db: LibsqlClient): Promise<void> {
   await db.exec(`
     CREATE TABLE IF NOT EXISTS places (
       id TEXT PRIMARY KEY,
@@ -116,8 +127,6 @@ async function initializeAndSeed(db: ReturnType<typeof createClient>): Promise<v
   const countResult = await db.execute('SELECT COUNT(*) as cnt FROM places');
   const countRow = countResult.rows[0] as { cnt: number } | undefined;
   if (!countRow || countRow.cnt === 0) {
-    const nowIso = new Date().toISOString();
-
     await db.execute('BEGIN TRANSACTION');
     try {
       for (let i = 0; i < SEED_PLACES.length; i++) {
@@ -209,7 +218,6 @@ async function initializeAndSeed(db: ReturnType<typeof createClient>): Promise<v
       await db.execute('ROLLBACK');
       throw err;
     }
-    void nowIso;
   }
 }
 
@@ -757,6 +765,6 @@ export async function getHealthStats() {
     status: 'ok',
     placesCount: (placesResult.rows[0] as { cnt: number }).cnt,
     reviewsCount: (reviewsResult.rows[0] as { cnt: number }).cnt,
-    dbPath: DB_PATH,
+    dbType: USE_TURSO ? 'turso' : 'local-sqlite',
   };
 }
