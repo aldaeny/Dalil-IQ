@@ -15,7 +15,9 @@ import type {
 } from './types';
 import { haversineDistanceKm, isPlaceOpenNow } from './utils';
 
-const DATA_DIR = path.join(process.cwd(), 'data');
+// Use /tmp for Vercel Serverless (read-only filesystem except /tmp)
+const isVercel = process.env.VERCEL === '1';
+const DATA_DIR = isVercel ? '/tmp/data' : path.join(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'dalil.db');
 
 declare global {
